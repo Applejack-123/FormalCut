@@ -6,7 +6,7 @@
 
 针对宇航级芯片故障注入验证中“故障数量多、仿真开销大”的痛点，本工具借助开源形式化工具链（Yosys + SymbiYosys + SMT 求解器），实现了对数字电路**内部寄存器级**故障的自动化注入与静态筛减。工具能够在给定的输入约束和观察点下，剔除“已证明无观察影响”的无效故障，从而大幅降低后续故障仿真的时间开销。
 
-当前版本已经完全走通 **Yosys 原生工具链**：故障注入使用 Yosys 内置 `mutate`，双副本比较和相等断言使用 Yosys 内置 `miter -equiv -make_assert`，证明使用 SBY + Yices，不再依赖 `fault_rtlil` 等外部插件。Python 只负责生成任务脚本、输入假设和“延迟注错”，不手写比较逻辑或断言。故障支持 **单 bit 永久翻转** 和 **单 bit 瞬时翻转** 两种时间语义，详细改造说明见 [docs/fault_timing_changes.md](docs/fault_timing_changes.md)。
+当前版本已经完全走通 **Yosys 原生工具链**：故障注入使用 Yosys 内置 `mutate`，双副本比较和相等断言使用 Yosys 内置 `miter -equiv -make_assert`，证明使用 SBY + Yices，不再依赖 `fault_rtlil` 等外部插件。Python 只负责生成任务脚本、输入假设和“延迟注错”harness，不手写比较逻辑或断言。故障支持 **单 bit 永久翻转** 和 **单 bit 瞬时翻转** 两种时间语义，并支持按注错周期展开故障空间（**寄存器 bit × 注错周期**），详细改造说明见 [docs/fault_timing_changes.md](docs/fault_timing_changes.md)。
 
 ## 🏗️ 技术架构与原理
 
@@ -19,23 +19,26 @@
    - `const0`：SA0 / stuck-at-0
 
    时间语义由 `--fault-timing` 控制：
-   - `permanent`（默认）：从注错拍开始持续有效，对应永久 bit-flip / 固化 SA0/SA1；
+   - `auto`（默认）：`flip`/`inv`（SEU）用瞬时，`set`/`reset`（SA0/SA1）用永久；
+   - `permanent`：从注错拍开始持续有效，对应永久 bit-flip / 固化 SA0/SA1；
    - `transient`：只在注错拍有效 1 拍，对应单粒子瞬态（SET/SEU 脉冲）。
 
-   每个任务只包含一个 `mutate ... -portbit N`，CSV 中的 `cell,bit,fault,fault_timing` 四列可以直接看到注错位点和时间语义。例如对 `counter` 的 bit0 做 `inv`，变异网表中只有 `assign count[0] = ~...`；bit1 只有 `count[1]`，其余 bit 保持不变，不存在“整个寄存器一起翻转”的情况。
+   注错周期由 `--inject-cycle` / `--inject-cycles` 控制，支持单值、列表和区间，例如 `4`、`3,4,5`、`0-5`。故障空间按 **寄存器 bit 位 × 注错周期** 展开：每个任务对应一个 `(cell, bit, cycle)` 三元组。
+
+   每个任务只包含一个 `mutate ... -portbit N`，CSV 中的 `cell,bit,fault,fault_timing,inject_cycle` 列可以直接看到注错位点、时间语义和注错周期。例如对 `counter` 的 bit0 做 `inv`，变异网表中只有 `assign count[0] = ~...`；bit1 只有 `count[1]`，其余 bit 保持不变，不存在“整个寄存器一起翻转”的情况。
 3. **双副本与 Miter（Yosys 内置）**：在同一个 Yosys 会话内分别构造故障副本和黄金副本，再用 `design -stash` / `design -copy-from` 把两者放在同一个设计中，最后用 `miter -equiv -flatten -make_assert` 生成标准等价比较器和相等断言。比较逻辑和 `$assert` 都由 Yosys 生成，不是 Python 手写的。故障副本先于黄金副本执行 `prep`，这样 `$procdff$N` 等自动单元名与 `extractor.py` 的解析结果完全一致。
-4. **共同初态 + 延迟注错**：
+4. **共同初态 + 延迟注错 + 指定周期**：
    - `setundef -init -zero` 把两个副本中未显式初始化的触发器统一为 0，保证共同初态；
    - 对时序设计，故障副本增加一个 `formacut_fault_en` 控制端，黄金副本也通过 `add -input` 补上同名端口，保证 `miter -equiv` 的接口一致；
-   - wrapper 用 `init_counter` 让 `formacut_fault_en` 在前 3 拍保持 0：`permanent` 模式下第 3 拍起一直为 1；`transient` 模式下第 3 拍为 1、第 4 拍回到 0；
-   - 前 3 拍两个副本逻辑完全一致，因此**不可能在注错之前出现断言失败**；
-   - 若开启自动约束且存在高有效 `rst`/`reset`，同样用这 3 拍完成复位，然后才释放复位并注入故障。
+   - wrapper 用 `cycle_counter` 记录绝对拍数：前 3 拍仍然是共同初态/复位窗口；`permanent` 模式下从指定周期 `N` 起一直为 1，`transient` 模式下只在第 `N` 拍为 1；
+   - 周期 `N >= 3` 时，前 `N` 拍故障为 0，两个副本逻辑完全一致，**不可能在注错之前出现断言失败**；周期 `N < 3` 时故障落在复位窗口内，是否被筛掉取决于复位和输出掩码（`masked_counter.v` 演示了这一点）；
+   - 若开启自动约束且存在高有效 `rst`/`reset`，前 3 拍保持复位，然后才释放复位。
 5. **等价验证（SBY + Yices）**：SBY 以 BMC 模式在指定深度内穷举输入，检查 Yosys miter 生成的 `$assert`：
    - 证明始终无差异（UNSAT） → **`PASS` / `PRUNED`（缩减）**
    - 找到反例（SAT） → **`FAIL` / `KEEP`（保留）**
    - 超时或未知 → **`UNKNOWN` / `TIMEOUT_KEEP`（保守保留）**
 
-> `PASS` 的含义是“在给定约束和深度内不存在可观察差异”，是一种有界形式化证明。`--depth` 指**注错后**的观察拍数，SBY 总深度 = `depth + 3`（3 拍共同初态窗口）；遇到更大的电路时可以降低深度换时间，或增大 `--timeout` 换覆盖率。
+> `PASS` 的含义是“在给定约束、注错周期和深度内不存在可观察差异”，是一种有界形式化证明。`--depth` 指**注错后**的观察拍数，每个任务的总 SBY 深度 = `depth + 注错周期 N`；遇到更大的电路时可以降低深度换时间，或增大 `--timeout` 换覆盖率。
 
 ## 📂 目录结构
 
@@ -46,7 +49,7 @@ FormalCut/
 │   ├── comb_alu/          # 带掩码 ALU
 │   ├── comb_test/         # 掩码测试
 │   ├── itc99/             # ITC'99 基准（b01、observer_test 等）
-│   └── seq_counter/       # 计数器、安全计数器、TMR 计数器、TMR 演示电路
+│   └── seq_counter/       # 计数器、安全计数器、TMR 计数器、TMR/掩码演示电路
 ├── core/                  # 核心自动化引擎
 │   ├── extractor.py       # 端口与寄存器提取（prep + flatten + write_json）
 │   ├── miter_builder.py   # 生成 Yosys mutate/miter 脚本与 SBY 任务
@@ -213,9 +216,51 @@ transient: 第 3 拍为 1，第 4 拍回到 0
 
 CSV 的 `fault_timing` 列会记录 `permanent` 或 `transient`。瞬时模式的详细实现、VCD 验证方法和语义边界见 [docs/fault_timing_changes.md](docs/fault_timing_changes.md)。
 
-> 工具每次按顶层模块名覆盖 `<top>_report.csv`。本次为了保留对比，另存了 `reports/tmr_demo_transient_report.csv` 和 `reports/tmr_demo_transient_summary.json`；重跑时以主报表为准。
+> 工具每次按顶层模块名覆盖 `<top>_report.csv`。本次保留的对照报表：`reports/tmr_demo_report.csv`（瞬时、周期 3–5）和 `reports/masked_counter_permanent_report.csv`（永久、周期 0–5）。
 
-### 7. 安全模式下的 SA0
+### 7. 按注错周期展开故障空间
+
+`masked_counter.v` 的 `out` 在 `rst=1` 时被强制为 0，内部计数器仍保持状态。对同一个寄存器的同一个 bit，不同注错周期会得到不同结论：
+
+```bash
+# 4 bit × 6 周期 = 24 个瞬时故障实例
+python core/main.py circuits/seq_counter/masked_counter.v masked_counter \
+    flip true --fault-timing transient --inject-cycles 0-5
+```
+
+结果：
+
+```text
+cycle 0,1,2: 12 PASS / PRUNED   （故障在复位窗口内，被 out 掩码）
+cycle 3,4,5: 12 FAIL / KEEP     （复位释放后可见）
+缩减率: 50.00%
+```
+
+永久模式对比：
+
+```bash
+python core/main.py circuits/seq_counter/masked_counter.v masked_counter \
+    flip true --fault-timing permanent --inject-cycles 0-5
+```
+
+```text
+24 个永久故障实例全部 KEEP，缩减率 0.00%
+```
+
+TMR 演示也可以按周期展开：
+
+```bash
+python core/main.py circuits/seq_counter/tmr_demo.v tmr_demo \
+    flip false --fault-timing transient --inject-cycles 3-5
+```
+
+```text
+16 bit × 3 周期 = 48 个故障实例
+PASS: 36，KEEP: 12，缩减率 75.00%
+raw 位的失败点分别在 step 3 / 4 / 5
+```
+
+### 8. 安全模式下的 SA0
 
 ```bash
 python core/main.py circuits/seq_counter/safe_counter.v safe_counter reset true "mode == 1'b1"
@@ -232,7 +277,7 @@ PASS (PRUNED): 4
 ## ⚙️ 参数说明
 
 ```text
-python core/main.py <电路文件[,电路文件2]> <顶层模块名> [故障类型] [是否加约束] [自定义约束] [--depth N] [--timeout S] [--fault-timing permanent|transient]
+python core/main.py <电路文件[,电路文件2]> <顶层模块名> [故障类型] [是否加约束] [自定义约束] [--depth N] [--timeout S] [--fault-timing auto|permanent|transient] [--inject-cycle 3 | --inject-cycles 0-5]
 ```
 
 | 参数 | 说明 |
@@ -242,9 +287,10 @@ python core/main.py <电路文件[,电路文件2]> <顶层模块名> [故障类�
 | 故障类型 | `flip`（SEU）、`set`（SA1）、`reset`（SA0） |
 | 是否加约束 | `true` / `false`；为 `true` 时自动加 `en == 1`，若存在 `rst`/`reset` 则先保持 3 拍复位再释放 |
 | 自定义约束 | 原 Verilog 信号名书写的假设表达式，例如 `"mode == 1'b1"`；如果表达式中出现 `en`/`rst`，则不再自动添加对应约束，避免冲突 |
-| `--depth N` | 注错后的观察拍数，默认 `5`；SBY 总深度为 `N + 3` |
+| `--depth N` | 注错后的观察拍数，默认 `5`；每个任务总深度 = `N + 注错周期` |
 | `--timeout S` | 单个 SBY 任务超时时间，默认 `600` 秒；超时按 `UNKNOWN / TIMEOUT_KEEP` 保守保留 |
-| `--fault-timing {permanent,transient}` | 故障时间语义：`permanent` 从注错拍起持续有效（默认），`transient` 只在注错拍有效 1 拍 |
+| `--fault-timing {auto,permanent,transient}` | 故障时间语义：`auto`（默认）让 `flip`/SEU 用瞬时、`set`/`reset` 用永久；`permanent` 从注错拍起持续有效；`transient` 只在注错拍有效 1 拍 |
+| `--inject-cycle N` / `--inject-cycles SPEC` | 注错周期，0-based 绝对拍数；支持单值、列表和区间，如 `4`、`3,4,5`、`0-5`。故障空间 = 寄存器 bit × 周期 |
 
 > 自动复位序列假设 `rst` / `reset` 为**高有效**。如果设计使用低有效复位（例如 `rst_n`），工具不会自动驱动它；请用自定义约束显式控制复位，或把端口命名为 `rst_n` 以避免被自动约束。
 
@@ -254,7 +300,7 @@ python core/main.py <电路文件[,电路文件2]> <顶层模块名> [故障类�
 
 | status | decision | 含义 |
 | --- | --- | --- |
-| `PASS` | `PRUNED` | 在约束和深度内证明触发条件不可满足，故障可被删掉 |
+| `PASS` | `PRUNED` | 在约束、注错周期和深度内证明触发条件不可满足，故障可被删掉 |
 | `FAIL` | `KEEP` | 找到反例，故障可观察，必须保留 |
 | `UNKNOWN` | `TIMEOUT_KEEP` | 求解超时或未知，保守保留 |
 | `ERROR` | `ERROR` | 工具链、脚本或解析错误 |
@@ -262,7 +308,7 @@ python core/main.py <电路文件[,电路文件2]> <顶层模块名> [故障类�
 报表输出：
 
 - `reports/<top>_report.csv`：逐故障的 `task,cell,bit,fault,fault_timing,status,decision,time,depth,inject_cycle`
-- `reports/<top>_summary.json`：故障模型、时间语义、总故障数、缩减/保留/未知/错误数、缩减率、BMC 深度、注错拍数、超时和总耗时
+- `reports/<top>_summary.json`：故障模型、时间语义、总故障数、缩减/保留/未知/错误数、缩减率、最大 BMC 深度、**注错周期列表 `inject_cycles`**、超时和总耗时
 
 ## 🧪 与旧版实现的差异
 
@@ -276,8 +322,9 @@ python core/main.py <电路文件[,电路文件2]> <顶层模块名> [故障类�
 - 在**同一个 Yosys 会话**中通过 `design -stash` / `design -copy-from` 保留两份 RTLIL；
 - 用 `miter -equiv -flatten -make_assert` 生成标准 miter，比较逻辑和相等断言都由 Yosys 生成，wrapper 严格连接 `in_*`；
 - 用 `mutate -port Q -portbit N` 做**逐 bit**注入，不再让整个寄存器一起翻转；
-- 用 `setundef -init -zero` 对齐初态，并让 `formacut_fault_en` 在前 3 拍保持 0，保证**注错前不会出现断言失败**；
+- 用 `setundef -init -zero` 对齐初态，并用 `cycle_counter` 控制注错时刻；周期 `N >= 3` 时前 `N` 拍故障为 0，保证**注错前不会出现断言失败**；
 - 支持 `--fault-timing permanent`（注错拍起持续有效）和 `--fault-timing transient`（只持续 1 拍），分别对应永久翻转和单粒子瞬态；
+- 支持 `--inject-cycle` / `--inject-cycles` 按周期展开故障空间（寄存器 bit × 注错周期），每个任务生成独立的 `miter_wrapper_cycN.v`；
 - 不再有独立的 `yosys -p mutate` 步骤，`sby` 一次性完成“注入 + miter + 求解”。
 
 ## 🔎 故障注入工具调研
@@ -291,14 +338,14 @@ python core/main.py <电路文件[,电路文件2]> <顶层模块名> [故障类�
 1. **观察点决定可缩减性**：`observer_test` 中寄存器物理上存在，但输出恒为 0，因此 2/2 故障被证明不可观察，缩减率 100%。
 2. **环境约束决定可缩减性**：`counter` 在 `en == 0` 冻结时，SA0 故障全部被掩盖（4/4 PASS）；同一电路去掉约束后，SEU 故障全部可观察（4/4 KEEP）。
 3. **冗余结构决定可缩减性**：纯 TMR 计数器对任意单 bit SEU 都能被多数表决器掩盖（12/12 PASS）；`tmr_demo` 同时包含 TMR 输出和无保护输出，结果为 **12 PRUNED + 4 KEEP = 75%**，能直观看出哪些故障被冗余掩盖、哪些仍然可见。
-4. **时间语义可切换**：`tmr_demo` 在 `--fault-timing permanent` 和 `transient` 两种模式下都得到 12 PRUNED / 4 KEEP；瞬时模式的 `fault_pulse` 只在第 3 拍为 1，负向 raw 位的失败点仍在 `step 3`，第 0–2 拍没有失败。
-5. **注错时刻可对齐**：在 `tmr_demo` 的负向用例中，SBY 的失败断言出现在 **step 3**，即 3 拍共同初态窗口之后；step 0–2 的断言全部通过，说明前 3 拍没有“未注错就失败”的假反例。
-6. **缩减率是“约束 + 观察点 + 冗余结构 + 深度 + 时间语义”的联合结论**，不是电路的绝对物理属性。
+4. **时间语义可切换**：`masked_counter` 在瞬时模式下周期 0–5 得到 12 PRUNED / 12 KEEP（50%），永久模式下同一批 24 个实例全部 KEEP（0%）——永久故障在复位释放后仍持续，瞬时故障在复位窗口内可以被掩码冲掉。
+5. **注错周期决定故障实例**：`tmr_demo` 在周期 3–5 展开为 16 bit × 3 周期 = 48 个实例，得到 36 PRUNED / 12 KEEP（75%）；raw 位的失败点分别在 `step 3`、`step 4`、`step 5`，证明每个任务确实在指定周期注错。`masked_counter` 的瞬时故障在周期 0–2 被 `out` 掩码、周期 3–5 可见，直观展示了“同一 bit、不同周期”可以有不同筛减结论。
+6. **缩减率是“约束 + 观察点 + 冗余结构 + 注错周期 + 时间语义 + 深度”的联合结论**，不是电路的绝对物理属性。
 
 ## 📝 后续计划
 
-- [ ] 接入 ITC'99 基准数据集，在更复杂的时序状态机上开展批量缩减实验。
-- [ ] 开展持续型 bit-flip、单周期瞬态 SEU、状态级 SEU 三种模型在不同约束下的缩减率对比分析。
+- [ ] 接入 ITC'99 基准数据集，在更复杂的时序状态机上按“寄存器 bit × 注错周期”批量展开并统计缩减率。
+- [ ] 开展持续型 bit-flip、单周期瞬态 SEU、状态级 SEU 三种模型在不同约束和不同注错周期下的对比分析。
 - [ ] 研究更严格的状态级 SEU 注入：直接翻转触发器状态位，使 D 与 Q 无关时也能持续，并与 uArchiFI 的时序故障模型做对比。
 - [ ] 为大电路提供自适应深度策略：根据寄存器宽度、可达状态和单任务耗时自动选择 `--depth`，在时间成本与证明强度之间取折中。
 - [ ] 开发基于 Web 的可视化 Dashboard（GUI），直观展示各类指标的统计柱状图。

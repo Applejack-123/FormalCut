@@ -30,6 +30,14 @@ def save_reports(results, circuit_name, timeout_sec=None):
     errors = sum(1 for r in results if r['status'] == 'ERROR')
     
     total_time = sum(r['time'] for r in results)
+    inject_cycles = sorted({
+        r.get('inject_cycle') for r in results
+        if isinstance(r.get('inject_cycle'), int)
+    })
+    depths = sorted({
+        r.get('depth') for r in results
+        if isinstance(r.get('depth'), int)
+    })
     
     summary = {
         "circuit": circuit_name,
@@ -41,8 +49,8 @@ def save_reports(results, circuit_name, timeout_sec=None):
         "unknown_faults": unknown,
         "error_faults": errors,
         "reduction_rate": f"{(pruned/total*100):.2f}%" if total > 0 else "0%",
-        "bmc_depth": results[0].get('depth', '') if results else '',
-        "inject_cycle": results[0].get('inject_cycle', '') if results else '',
+        "bmc_depth": depths[-1] if depths else '',
+        "inject_cycles": inject_cycles,
         "timeout_sec": timeout_sec,
         "formal_time_sec": round(total_time, 2)
     }
