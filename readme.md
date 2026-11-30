@@ -1,4 +1,4 @@
-# FormaCut: 基于 Yosys 原生生态的形式化故障空间筛减工具
+# FormalCut: 基于 Yosys 原生生态的形式化故障空间筛减工具
 
 ## 📖 项目简介
 
