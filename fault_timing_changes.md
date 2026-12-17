@@ -270,4 +270,4 @@ FAIL/KEEP:   24
 | `readme.md` | 使用说明、参数、结果 |
 | `circuits/seq_counter/tmr_demo.v` | TMR + 无保护输出演示 |
 | `circuits/seq_counter/masked_counter.v` | 复位窗口输出掩码演示 |
-| `docs/fault_timing_changes.md` | 本文档 |
+| `fault_timing_changes.md` | 本文档 |

@@ -6,7 +6,7 @@
 
 针对宇航级芯片故障注入验证中“故障数量多、仿真开销大”的痛点，本工具借助开源形式化工具链（Yosys + SymbiYosys + SMT 求解器），实现了对数字电路**内部寄存器级**故障的自动化注入与静态筛减。工具能够在给定的输入约束和观察点下，剔除“已证明无观察影响”的无效故障，从而大幅降低后续故障仿真的时间开销。
 
-当前版本已经完全走通 **Yosys 原生工具链**：故障注入使用 Yosys 内置 `mutate`，双副本比较和相等断言使用 Yosys 内置 `miter -equiv -make_assert`，证明使用 SBY + Yices，不再依赖 `fault_rtlil` 等外部插件。Python 只负责生成任务脚本、输入假设和“延迟注错”harness，不手写比较逻辑或断言。故障支持 **单 bit 永久翻转** 和 **单 bit 瞬时翻转** 两种时间语义，并支持按注错周期展开故障空间（**寄存器 bit × 注错周期**），详细改造说明见 [docs/fault_timing_changes.md](docs/fault_timing_changes.md)。
+当前版本已经完全走通 **Yosys 原生工具链**：故障注入使用 Yosys 内置 `mutate`，双副本比较和相等断言使用 Yosys 内置 `miter -equiv -make_assert`，证明使用 SBY + Yices，不再依赖 `fault_rtlil` 等外部插件。Python 只负责生成任务脚本、输入假设和“延迟注错”harness，不手写比较逻辑或断言。故障支持 **单 bit 永久翻转** 和 **单 bit 瞬时翻转** 两种时间语义，并支持按注错周期展开故障空间（**寄存器 bit × 注错周期**），详细改造说明见 [fault_timing_changes.md](fault_timing_changes.md)。
 
 ## 🏗️ 技术架构与原理
 
@@ -214,7 +214,7 @@ transient: 第 3 拍为 1，第 4 拍回到 0
 | `counter reset true "en == 1'b0" --fault-timing transient` | 4/4 PRUNED，100% |
 | `counter flip false --fault-timing transient` | 4/4 KEEP，0% |
 
-CSV 的 `fault_timing` 列会记录 `permanent` 或 `transient`。瞬时模式的详细实现、VCD 验证方法和语义边界见 [docs/fault_timing_changes.md](docs/fault_timing_changes.md)。
+CSV 的 `fault_timing` 列会记录 `permanent` 或 `transient`。瞬时模式的详细实现、VCD 验证方法和语义边界见 [fault_timing_changes.md](fault_timing_changes.md)。
 
 > 工具每次按顶层模块名覆盖 `<top>_report.csv`。本次保留的对照报表：`reports/tmr_demo_report.csv`（瞬时、周期 3–5）和 `reports/masked_counter_permanent_report.csv`（永久、周期 0–5）。
 
@@ -331,7 +331,7 @@ python core/main.py <电路文件[,电路文件2]> <顶层模块名> [故障类�
 
 - **Yosys `mutate`**：本次采用的方案。`-port Q -portbit N` 直接选中寄存器 Q 端的单个 bit，`-ctrl` 提供外部使能，适合“同初态、延迟注错”的形式化流程；MCY 的变异覆盖同样基于这套 `mutate` 基础设施（[MCY Methodology](https://yosyshq.readthedocs.io/projects/mcy/en/latest/methodology.html)）。
 - **uArchiFI `fault_rtlil`**：面向微架构级故障注入，支持对选中信号做故障注入和时序控制，但定位对象是 RTLIL 信号/线网，通常只能在 D/Q 端做整端口或信号级注入（[uArchiFI](https://github.com/CEA-LIST/uArchiFI)）。它更适合系统级、带时序攻击模型的实验，不是“寄存器单 bit”场景的最短路径。
-- 结论：当前需求不需要额外引入插件；Yosys 内置 `mutate -portbit` 已经能做到单 bit。单周期瞬态已经通过 `--fault-timing transient` 的 `fault_pulse` 控制端实现；如果后续要求“严格翻转 FF 状态位、且与 D 无关也持续”，需要进一步做状态级注入（见 [docs/fault_timing_changes.md](docs/fault_timing_changes.md) 第 6 节）。
+- 结论：当前需求不需要额外引入插件；Yosys 内置 `mutate -portbit` 已经能做到单 bit。单周期瞬态已经通过 `--fault-timing transient` 的 `fault_pulse` 控制端实现；如果后续要求“严格翻转 FF 状态位、且与 D 无关也持续”，需要进一步做状态级注入（见 [fault_timing_changes.md](fault_timing_changes.md) 第 6 节）。
 
 ## 📊 核心实验结论
 
@@ -341,6 +341,22 @@ python core/main.py <电路文件[,电路文件2]> <顶层模块名> [故障类�
 4. **时间语义可切换**：`masked_counter` 在瞬时模式下周期 0–5 得到 12 PRUNED / 12 KEEP（50%），永久模式下同一批 24 个实例全部 KEEP（0%）——永久故障在复位释放后仍持续，瞬时故障在复位窗口内可以被掩码冲掉。
 5. **注错周期决定故障实例**：`tmr_demo` 在周期 3–5 展开为 16 bit × 3 周期 = 48 个实例，得到 36 PRUNED / 12 KEEP（75%）；raw 位的失败点分别在 `step 3`、`step 4`、`step 5`，证明每个任务确实在指定周期注错。`masked_counter` 的瞬时故障在周期 0–2 被 `out` 掩码、周期 3–5 可见，直观展示了“同一 bit、不同周期”可以有不同筛减结论。
 6. **缩减率是“约束 + 观察点 + 冗余结构 + 注错周期 + 时间语义 + 深度”的联合结论**，不是电路的绝对物理属性。
+
+## 🧪 实验复现与初步结果
+
+- 实验设计方案与 T1–T6 原始数据、初步分析：[实验设计方案1.md](实验设计方案1.md)
+- 一键脚本与口径说明：[experiments/README.md](experiments/README.md)
+- 本轮原始输出目录：[reports/experiments/](reports/experiments/)
+
+```powershell
+# Windows
+powershell -ExecutionPolicy Bypass -File experiments\run_all.ps1
+
+# 或直接运行
+python -B experiments/run_experiments.py
+```
+
+本轮实测摘要：C2 `tmr_demo` 48→36 PRUNED/12 KEEP（75%），C3 `masked_counter` 24→12 PRUNED/12 KEEP（50%），两个电路的 0 误筛核查均通过；C1 纯组合加法器无内部寄存器（N=0），不能作为有效对照。当前 T2 的形式化耗时高于全仿真（0.545× / 0.508×），效率结论与 C1 电路需要按 `实验设计方案1.md` 第 4.1 节重做。
 
 ## 📝 后续计划
 
